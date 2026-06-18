@@ -49,6 +49,7 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          set -euo pipefail
           sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo -E apt-get -qq update
           sudo -E apt-get -y install wget python3
@@ -64,72 +65,115 @@ jobs:
       - name: Download file ${{ github.event.inputs.type_file }}
         working-directory: /workdir
         run: |
-          df -hT $PWD
-          if [ $(echo ${{ github.event.inputs.img_url }} | grep "drive.") ]; then
-            if [ $(echo ${{ github.event.inputs.img_url }} | awk -F "/" '{print $6}') ]; then
-              link_gdrive=$(echo ${{ github.event.inputs.img_url }} | awk -F "/" '{print $6}')
+          set -euo pipefail
+          df -hT "$PWD"
+          IMG_URL="${{ github.event.inputs.img_url }}"
+          OUT_FILE="openwrt/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}"
+          if echo "${IMG_URL}" | grep -q "drive."; then
+            if echo "${IMG_URL}" | awk -F "/" '{print $6}' | grep -q .; then
+              link_gdrive=$(echo "${IMG_URL}" | awk -F "/" '{print $6}')
             else
-              link_gdrive=$(echo ${{ github.event.inputs.img_url }} | awk -F "/" '{print $4}' | awk -F "?id=" '{print $2}'|awk -F "&export" '{print $1}')
+              link_gdrive=$(echo "${IMG_URL}" | awk -F "/" '{print $4}' | awk -F "?id=" '{print $2}' | awk -F "&export" '{print $1}')
             fi
-            sudo gdown ${link_gdrive} -O openwrt/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}
+            if [ -z "${link_gdrive}" ]; then
+              echo "::error::Failed to extract Google Drive file ID from URL: ${IMG_URL}"
+              exit 1
+            fi
+            sudo gdown "${link_gdrive}" -O "${OUT_FILE}"
+          elif echo "${IMG_URL}" | grep -q "mediafire.com"; then
+            sudo mediafire-dl "${IMG_URL}" -o "${OUT_FILE}"
+          elif echo "${IMG_URL}" | grep -q "mega.nz"; then
+            file_mega=$(sudo mega-get "${IMG_URL}" | awk -F: '{print $2}')
+            if [ -z "${file_mega}" ]; then
+              echo "::error::mega-get did not return a file path"
+              exit 1
+            fi
+            sudo mv "${file_mega}" "${OUT_FILE}"
           else
-            if [ $(echo ${{ github.event.inputs.img_url }} | grep "mediafire.com") ]; then
-              sudo mediafire-dl ${{ github.event.inputs.img_url }} -o openwrt/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}
-            else
-              if [ $(echo ${{ github.event.inputs.img_url }} | grep "mega.nz") ]; then
-                file_mega=$(sudo mega-get ${{ github.event.inputs.img_url }} | awk -F: '{print $2}')
-                sudo mv ${file_mega} openwrt/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}
-              else
-                sudo wget --no-check-certificate ${{ github.event.inputs.img_url }} -O openwrt/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}
-              fi
-            fi
+            sudo wget --no-check-certificate "${IMG_URL}" -O "${OUT_FILE}"
           fi
-          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          if [ ! -s "${OUT_FILE}" ]; then
+            echo "::error::Downloaded file is missing or empty: ${OUT_FILE}"
+            exit 1
+          fi
+          echo "Download successful: $(ls -lh "${OUT_FILE}")"
+          ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
       - name: Extract firmware
         id: extract
         run: |
+          set -euo pipefail
           sudo mv u-boot.bin /workdir/openwrt
           sudo mv boot-mod-sdcard.tar.gz /workdir/openwrt
           cd openwrt
           sudo mkdir -p boot
-          if [ ${{ github.event.inputs.type_file }} = "img.gz" ]; then
-            sudo gunzip ${{ github.event.inputs.name_file }}.img.gz
+          if [ "${{ github.event.inputs.type_file }}" = "img.gz" ]; then
+            sudo gunzip "${{ github.event.inputs.name_file }}.img.gz"
           else
-            sudo unxz ${{ github.event.inputs.name_file }}.img.xz
+            sudo unxz "${{ github.event.inputs.name_file }}.img.xz"
           fi
-          device=$(sudo losetup -fP --show ${{ github.event.inputs.name_file }}.img)
-          sudo mount ${device}p1 boot
+          if [ ! -f "${{ github.event.inputs.name_file }}.img" ]; then
+            echo "::error::Decompressed image file not found"
+            exit 1
+          fi
+          device=$(sudo losetup -fP --show "${{ github.event.inputs.name_file }}.img")
+          if [ -z "${device}" ]; then
+            echo "::error::losetup failed to attach the image"
+            exit 1
+          fi
+          echo "Loop device: ${device}"
+          cleanup() {
+            echo "Cleaning up loop device ${device}"
+            sudo umount "${device}p1" 2>/dev/null || true
+            sudo losetup -d "${device}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo mount "${device}p1" boot
           (cd boot && sudo tar xfz /workdir/openwrt/boot-mod-sdcard.tar.gz)
-          echo -e "Patching extlinux.conf"
+          echo "Patching extlinux.conf"
           uenv=$(sudo cat /workdir/openwrt/boot/uEnv.txt | grep APPEND | awk -F "root=" '{print $2}')
+          if [ -z "${uenv}" ]; then
+            echo "::error::Failed to extract root= value from uEnv.txt"
+            exit 1
+          fi
           extlinux=$(sudo cat /workdir/openwrt/boot/extlinux/extlinux.conf | grep APPEND | awk -F "root=" '{print $2}')
-          sudo sed -i "s/$extlinux/$uenv/g" /workdir/openwrt/boot/extlinux/extlinux.conf
-          sleep 1
-          echo -e "Patching boot.ini"
-          if [ ${{ github.event.inputs.type_dtb }} = "b860h" ]; then
+          if [ -z "${extlinux}" ]; then
+            echo "::error::Failed to extract root= value from extlinux.conf"
+            exit 1
+          fi
+          sudo sed -i "s/${extlinux}/${uenv}/g" /workdir/openwrt/boot/extlinux/extlinux.conf
+          echo "Patching boot.ini"
+          if [ "${{ github.event.inputs.type_dtb }}" = "b860h" ]; then
             dtb="meson-gxl-s905x-b860h.dtb"
-          elif [ ${{ github.event.inputs.type_dtb }} = "hg680p" ]; then
+          elif [ "${{ github.event.inputs.type_dtb }}" = "hg680p" ]; then
             dtb="meson-gxl-s905x-p212.dtb"
+          else
+            echo "::error::Unknown device type: ${{ github.event.inputs.type_dtb }}"
+            exit 1
           fi
           boot=$(sudo cat /workdir/openwrt/boot/boot.ini | grep dtb | awk -F "/" '{print $4}' | cut -d'"' -f1)
-          sudo sed -i "s/$boot/$dtb/g" /workdir/openwrt/boot/boot.ini
-          sudo sed -i "s/$boot/$dtb/g" /workdir/openwrt/boot/extlinux/extlinux.conf
-          sudo umount ${device}p1
-          sleep 1
-          echo -e "Adding Amlogic Bootloader"
-          sudo dd if=u-boot.bin of=${device} bs=1 count=444 conv=fsync 2>/dev/null
-          sudo dd if=u-boot.bin of=${device} bs=512 skip=1 seek=1 conv=fsync 2>/dev/null
-          sudo losetup -d ${device}
-          echo -e "Patching Success"
-          sleep 1
-          echo -e "Compress file img"
-          if [ ${{ github.event.inputs.type_file }} = "img.gz" ]; then
-            sudo gzip ${{ github.event.inputs.name_file }}.img
-          else
-            sudo xz ${{ github.event.inputs.name_file }}.img
+          if [ -z "${boot}" ]; then
+            echo "::error::Failed to extract dtb filename from boot.ini"
+            exit 1
           fi
-          echo -e "Compress Success"
+          sudo sed -i "s/${boot}/${dtb}/g" /workdir/openwrt/boot/boot.ini
+          sudo sed -i "s/${boot}/${dtb}/g" /workdir/openwrt/boot/extlinux/extlinux.conf
+          sudo umount "${device}p1"
+          sleep 1
+          echo "Adding Amlogic Bootloader"
+          sudo dd if=u-boot.bin of="${device}" bs=1 count=444 conv=fsync
+          sudo dd if=u-boot.bin of="${device}" bs=512 skip=1 seek=1 conv=fsync
+          sudo losetup -d "${device}"
+          trap - EXIT
+          echo "Patching Success"
+          sleep 1
+          echo "Compress file img"
+          if [ "${{ github.event.inputs.type_file }}" = "img.gz" ]; then
+            sudo gzip "${{ github.event.inputs.name_file }}.img"
+          else
+            sudo xz "${{ github.event.inputs.name_file }}.img"
+          fi
+          echo "Compress Success"
           echo "FIRMWARE=$PWD/${{ github.event.inputs.name_file }}.${{ github.event.inputs.type_file }}" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
@@ -138,7 +182,7 @@ jobs:
           ls -l /workdir/openwrt
           
       - name: Upload firmware for b860h
-        if: ${{ github.event.inputs.type_dtb == 'b860h' }}
+        if: ${{ github.event.inputs.type_dtb == 'b860h' && steps.extract.outputs.status == 'success' }}
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
@@ -147,7 +191,7 @@ jobs:
           release_name: "B860H Firmware Release"
 
       - name: Upload firmware for hg680p
-        if: ${{ github.event.inputs.type_dtb == 'hg680p' }}
+        if: ${{ github.event.inputs.type_dtb == 'hg680p' && steps.extract.outputs.status == 'success' }}
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
