@@ -1,0 +1,92 @@
+#==========================================================================
+# Reusable workflow: shared build logic for boot-mod-sdcard
+# Called by boot-mod-sdcard.yml (workflow_dispatch) and telegram.yml (repository_dispatch)
+#==========================================================================
+
+name: Build Firmware (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      type_dtb:
+        description: "Device type (b860h or hg680p)"
+        required: true
+        type: string
+      type_file:
+        description: "Compression format (img.xz or img.gz)"
+        required: true
+        type: string
+      img_url:
+        description: "URL of the firmware image"
+        required: true
+        type: string
+      name_file:
+        description: "Output firmware file name"
+        required: true
+        type: string
+
+env:
+  TZ: Asia/Jakarta
+
+jobs:
+  build:
+    runs-on: ubuntu-20.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo -E apt-get -qq update
+          sudo -E apt-get -y install wget python3
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo pip3 install gdown
+          sudo pip3 install git+https://github.com/Juvenal-Yescas/mediafire-dl
+          wget https://mega.nz/linux/repo/xUbuntu_20.04/amd64/megacmd-xUbuntu_20.04_amd64.deb && sudo apt install "$PWD/megacmd-xUbuntu_20.04_amd64.deb"
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir/openwrt
+          sudo chown $USER:$GROUPS /workdir
+
+      - name: Download file ${{ inputs.type_file }}
+        working-directory: /workdir
+        run: |
+          df -hT $PWD
+          bash "$GITHUB_WORKSPACE/.github/scripts/download-firmware.sh" \
+            "${{ inputs.img_url }}" \
+            "openwrt/${{ inputs.name_file }}.${{ inputs.type_file }}"
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+      - name: Extract firmware
+        id: extract
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/build-firmware.sh" \
+            "${{ inputs.type_file }}" \
+            "${{ inputs.name_file }}" \
+            "${{ inputs.type_dtb }}"
+
+      - name: List files in /workdir/openwrt
+        run: |
+          ls -l /workdir/openwrt
+
+      - name: Upload firmware for b860h
+        if: ${{ inputs.type_dtb == 'b860h' }}
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: /workdir/openwrt/${{ inputs.name_file }}.${{ inputs.type_file }}
+          tag: b860h-${{ github.ref }}
+          release_name: "B860H Firmware Release"
+
+      - name: Upload firmware for hg680p
+        if: ${{ inputs.type_dtb == 'hg680p' }}
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: /workdir/openwrt/${{ inputs.name_file }}.${{ inputs.type_file }}
+          tag: hg680p-${{ github.ref }}
+          release_name: "HG680P Firmware Release"
