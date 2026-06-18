@@ -42,7 +42,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
       - name: Initialization environment
         env:
@@ -62,42 +62,59 @@ jobs:
 
       - name: Download file ${{ github.event.client_payload.type_file }}
         working-directory: /workdir
+        env:
+          INPUT_IMG_URL: ${{ github.event.client_payload.img_url }}
+          INPUT_NAME_FILE: ${{ github.event.client_payload.name_file }}
+          INPUT_TYPE_FILE: ${{ github.event.client_payload.type_file }}
         run: |
           df -hT $PWD
-          if [ $(echo ${{ github.event.client_payload.img_url }} | grep "drive.") ]; then
-            if [ $(echo ${{ github.event.client_payload.img_url }} | awk -F "/" '{print $6}') ]; then
-              link_gdrive=$(echo ${{ github.event.client_payload.img_url }} | awk -F "/" '{print $6}')
+          # Validate URL format
+          if ! echo "$INPUT_IMG_URL" | grep -qE '^https?://'; then
+            echo "Error: img_url must be a valid HTTP/HTTPS URL"
+            exit 1
+          fi
+          # Sanitize name_file to allow only alphanumeric, hyphens, underscores
+          SAFE_NAME=$(echo "$INPUT_NAME_FILE" | sed 's/[^a-zA-Z0-9._-]//g')
+          if [ -z "$SAFE_NAME" ]; then
+            echo "Error: name_file contains no valid characters"
+            exit 1
+          fi
+          if echo "$INPUT_IMG_URL" | grep -q "drive."; then
+            if echo "$INPUT_IMG_URL" | awk -F "/" '{print $6}' | grep -q .; then
+              link_gdrive=$(echo "$INPUT_IMG_URL" | awk -F "/" '{print $6}')
             else
-              link_gdrive=$(echo ${{ github.event.client_payload.img_url }} | awk -F "/" '{print $4}' | awk -F "?id=" '{print $2}'|awk -F "&export" '{print $1}')
+              link_gdrive=$(echo "$INPUT_IMG_URL" | awk -F "/" '{print $4}' | awk -F "?id=" '{print $2}' | awk -F "&export" '{print $1}')
             fi
-            sudo gdown ${link_gdrive} -O openwrt/${{ github.event.client_payload.name_file }}.${{ github.event.client_payload.type_file }}
+            sudo gdown "${link_gdrive}" -O "openwrt/${SAFE_NAME}.${INPUT_TYPE_FILE}"
+          elif echo "$INPUT_IMG_URL" | grep -q "mediafire.com"; then
+            sudo mediafire-dl "$INPUT_IMG_URL" -o "openwrt/${SAFE_NAME}.${INPUT_TYPE_FILE}"
+          elif echo "$INPUT_IMG_URL" | grep -q "mega.nz"; then
+            file_mega=$(sudo mega-get "$INPUT_IMG_URL" | awk -F: '{print $2}')
+            sudo mv "${file_mega}" "openwrt/${SAFE_NAME}.${INPUT_TYPE_FILE}"
           else
-            if [ $(echo ${{ github.event.client_payload.img_url }} | grep "mediafire.com") ]; then
-              sudo mediafire-dl ${{ github.event.client_payload.img_url }} -o openwrt/${{ github.event.client_payload.name_file }}.${{ github.event.client_payload.type_file }}
-            else
-              if [ $(echo ${{ github.event.client_payload.img_url }} | grep "mega.nz") ]; then
-                file_mega=$(sudo mega-get ${{ github.event.client_payload.img_url }} | awk -F: '{print $2}')
-                sudo mv ${file_mega} openwrt/${{ github.event.client_payload.name_file }}.${{ github.event.client_payload.type_file }}
-              else
-                sudo wget --no-check-certificate ${{ github.event.client_payload.img_url }} -O openwrt/${{ github.event.client_payload.name_file }}.${{ github.event.client_payload.type_file }}
-              fi
-            fi
+            sudo wget "$INPUT_IMG_URL" -O "openwrt/${SAFE_NAME}.${INPUT_TYPE_FILE}"
           fi
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
       - name: Extract firmware
         id: extract
+        env:
+          INPUT_TYPE_FILE: ${{ github.event.client_payload.type_file }}
+          INPUT_NAME_FILE: ${{ github.event.client_payload.name_file }}
+          INPUT_TYPE_DTB: ${{ github.event.client_payload.type_dtb }}
         run: |
           sudo mv u-boot.bin /workdir/openwrt
           sudo mv boot-mod-sdcard.tar.gz /workdir/openwrt
           cd openwrt
           sudo mkdir -p boot
-          if [ ${{ github.event.client_payload.type_file }} = "img.gz" ]; then
-            sudo gunzip ${{ github.event.client_payload.name_file }}.img.gz
+          # Sanitize name_file
+          SAFE_NAME=$(echo "$INPUT_NAME_FILE" | sed 's/[^a-zA-Z0-9._-]//g')
+          if [ "$INPUT_TYPE_FILE" = "img.gz" ]; then
+            sudo gunzip "${SAFE_NAME}.img.gz"
           else
-            sudo unxz ${{ github.event.client_payload.name_file }}.img.xz
+            sudo unxz "${SAFE_NAME}.img.xz"
           fi
-          device=$(sudo losetup -fP --show ${{ github.event.client_payload.name_file }}.img)
+          device=$(sudo losetup -fP --show "${SAFE_NAME}.img")
           sudo mount ${device}p1 boot
           (cd boot && sudo tar xfz /workdir/openwrt/boot-mod-sdcard.tar.gz)
           echo -e "Patching extlinux.conf"
@@ -106,9 +123,9 @@ jobs:
           sudo sed -i "s/$extlinux/$uenv/g" /workdir/openwrt/boot/extlinux/extlinux.conf
           sleep 1
           echo -e "Patching boot.ini"
-          if [ ${{ github.event.client_payload.type_dtb }} = "b860h" ]; then
+          if [ "$INPUT_TYPE_DTB" = "b860h" ]; then
             dtb="meson-gxl-s905x-b860h.dtb"
-          elif [ ${{ github.event.client_payload.type_dtb }} = "hg680p" ]; then
+          elif [ "$INPUT_TYPE_DTB" = "hg680p" ]; then
             dtb="meson-gxl-s905x-p212.dtb"
           fi
           boot=$(sudo cat /workdir/openwrt/boot/boot.ini | grep dtb | awk -F "/" '{print $4}' | cut -d'"' -f1)
@@ -123,13 +140,13 @@ jobs:
           echo -e "Patching Success"
           sleep 1
           echo -e "Compress file img"
-          if [ ${{ github.event.client_payload.type_file }} = "img.gz" ]; then
-            sudo gzip ${{ github.event.client_payload.name_file }}.img
+          if [ "$INPUT_TYPE_FILE" = "img.gz" ]; then
+            sudo gzip "${SAFE_NAME}.img"
           else
-            sudo xz ${{ github.event.client_payload.name_file }}.img
+            sudo xz "${SAFE_NAME}.img"
           fi
           echo -e "Compress Success"
-          echo "FIRMWARE=$PWD/${{ github.event.client_payload.name_file }}.${{ github.event.client_payload.type_file }}" >> $GITHUB_ENV
+          echo "FIRMWARE=$PWD/${SAFE_NAME}.${INPUT_TYPE_FILE}" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: List files in /workdir/openwrt
